@@ -5,7 +5,7 @@ import math
 import re
 import time
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Literal, Sequence
 
 import dotenv
 
@@ -25,6 +25,7 @@ from forecasting_tools import (
     AskNewsSearcher,
     BinaryQuestion,
     ForecastBot,
+    ForecastReport,
     GeneralLlm,
     MetaculusClient,
     MetaculusQuestion,
@@ -70,6 +71,24 @@ def _clip_text(text: str | None, max_chars: int) -> str:
     head = max_chars * 2 // 3
     tail = max_chars - head - len(marker)
     return f"{s[:head]}{marker}{s[-tail:]}" if tail > 0 else s[:max_chars]
+
+
+def _question_close_sort_key(question: MetaculusQuestion) -> float:
+    """Order questions by soonest close_time first so urgent windows run before newer ones."""
+    ct = getattr(question, "close_time", None)
+    if not isinstance(ct, datetime):
+        return float("inf")
+    if ct.tzinfo is None:
+        ct = ct.replace(tzinfo=timezone.utc)
+    return ct.timestamp()
+
+
+def _is_already_closed_error(item: object) -> bool:
+    """Return True when a question closed mid-batch before its forecast was posted."""
+    return (
+        isinstance(item, BaseException)
+        and "already closed to forecasting" in str(item).lower()
+    )
 
 
 _BINARY_PROB_TAIL_RE = re.compile(
@@ -382,6 +401,16 @@ class FallTemplateBot2026(ForecastBot):
                     f"Falling back to default MC aggregation for {question.page_url}: {exc}"
                 )
         return await super()._aggregate_predictions(predictions, question)
+
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: bool = False,
+    ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        ordered = sorted(questions, key=_question_close_sort_key)
+        return await super().forecast_questions(
+            ordered, return_exceptions=return_exceptions
+        )
 
     ##################################### RESEARCH #####################################
 
@@ -1062,6 +1091,12 @@ if __name__ == "__main__":
             )
         )
 
+    closed_races = [r for r in forecast_reports if _is_already_closed_error(r)]
+    for race_err in closed_races:
+        logger.warning(f"Skipping mid-batch closed question error: {race_err}")
+    forecast_reports = [
+        r for r in forecast_reports if not _is_already_closed_error(r)
+    ]
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
