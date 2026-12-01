@@ -53,6 +53,11 @@ logger = logging.getLogger(__name__)
 
 _PAID_LLM_ENV_VARS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 
+EXTRA_BOT_PRIZE_TOURNAMENTS: tuple[tuple[str, str | int], ...] = (
+    ("market_pulse", "market-pulse-26q4"),
+    ("animal_futures", 33016),
+)
+
 _FORECAST_LENSES: tuple[str, str, str] = (
     "Analytical Lens (Balanced Synthesis): Give equal weight to outside-view base rates and inside-view primary evidence, explicitly checking status-quo inertia.",
     "Analytical Lens (Skeptical Red-Team): Anchor strictly on historical base rates and institutional friction; challenge hype and detail concrete reasons consensus headlines could disappoint or slip past the deadline.",
@@ -106,6 +111,57 @@ def _extract_binary_probability_from_tail(reasoning: str) -> float | None:
     if 0.0 <= val <= 100.0:
         return val / 100.0
     return None
+
+
+_NUMERIC_PCT_TAIL_RE = re.compile(
+    r"(?i)percentile\s*(10|20|40|60|80|90)\s*[:=]\s*\*{0,2}\s*"
+    r"([-+]?\$?\s*\d[\d,]*(?:\.\d+)?)\s*(?:%|pp|percentage\s*points?)?\s*\*{0,2}"
+)
+_NUMERIC_UNSAFE_SUFFIX_RE = re.compile(
+    r"^(?:[eE][+-]?\d|\s*(?:million|billion|thousand|trillion|[kmb])\b)", re.I
+)
+_REQUIRED_NUMERIC_PCTS = (10, 20, 40, 60, 80, 90)
+
+
+def _extract_numeric_percentiles_from_tail(
+    reasoning: str,
+    question: NumericQuestion,
+) -> list[Percentile] | None:
+    """Fast-parse strict monotonic P10..P90 values from reasoning tail without an LLM call."""
+    tail = (reasoning or "").strip()[-700:]
+    if not tail:
+        return None
+    parsed: dict[int, float] = {}
+    for m in _NUMERIC_PCT_TAIL_RE.finditer(tail):
+        suffix = tail[m.end() : m.end() + 20]
+        if _NUMERIC_UNSAFE_SUFFIX_RE.match(suffix):
+            return None
+        pct_key = int(m.group(1))
+        num_str = m.group(2).replace(",", "").replace("$", "").replace(" ", "")
+        try:
+            val = float(num_str)
+        except ValueError:
+            return None
+        if not math.isfinite(val):
+            return None
+        parsed[pct_key] = val
+
+    if set(parsed.keys()) != set(_REQUIRED_NUMERIC_PCTS):
+        return None
+
+    vals = [parsed[p] for p in _REQUIRED_NUMERIC_PCTS]
+    if not all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)):
+        return None
+
+    if not question.open_lower_bound and vals[0] < float(question.lower_bound):
+        return None
+    if not question.open_upper_bound and vals[-1] > float(question.upper_bound):
+        return None
+
+    return [
+        Percentile(percentile=p / 100.0, value=parsed[p])
+        for p in _REQUIRED_NUMERIC_PCTS
+    ]
 
 
 def _aggregate_binary_log_odds(
@@ -172,6 +228,49 @@ def _aggregate_multiple_choice_log_pool(
             for name, p in zip(option_names, probs)
         ]
     )
+
+
+def _build_ensemble_llms() -> list[GeneralLlm]:
+    """Return 3 heterogeneous free LLMs (Gemini + Groq) aligned with _FORECAST_LENSES."""
+    if any(is_real_env(k) for k in _PAID_LLM_ENV_VARS):
+        return []
+    if not (is_real_env("GEMINI_API_KEY") and is_real_env("GROQ_API_KEY")):
+        return []
+    return [
+        GeneralLlm(
+            model="gemini/gemini-3.6-flash",
+            timeout=90,
+            allowed_tries=4,
+            fallbacks=[
+                "gemini/gemini-3-flash-preview",
+                "gemini/gemini-3.8-flash",
+                "gemini/gemini-3.5-flash-lite",
+                "groq/openai/gpt-oss-120b",
+                "groq/openai/gpt-oss-20b",
+            ],
+        ),
+        GeneralLlm(
+            model="groq/openai/gpt-oss-120b",
+            timeout=90,
+            allowed_tries=4,
+            fallbacks=[
+                "groq/openai/gpt-oss-20b",
+                "gemini/gemini-3.6-flash",
+                "gemini/gemini-3.5-flash-lite",
+            ],
+        ),
+        GeneralLlm(
+            model="gemini/gemini-3-flash-preview",
+            timeout=90,
+            allowed_tries=4,
+            fallbacks=[
+                "gemini/gemini-3.6-flash",
+                "gemini/gemini-3.8-flash",
+                "groq/openai/gpt-oss-120b",
+                "gemini/gemini-3.5-flash-lite",
+            ],
+        ),
+    ]
 
 
 def _build_runtime_config() -> tuple[
@@ -347,6 +446,7 @@ class FallTemplateBot2026(ForecastBot):
     _structure_output_validation_samples = 2
     as_of_date: str | None = None
     _min_llm_call_interval: float = 3.0
+    _ensemble_llms: list[GeneralLlm] = []
 
     def _today_str(self) -> str:
         return self.as_of_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -363,7 +463,7 @@ class FallTemplateBot2026(ForecastBot):
             limiters[loop] = sem
         return sem
 
-    def _next_lens_instruction(self, question: MetaculusQuestion) -> str:
+    def _next_lens_and_slot(self, question: MetaculusQuestion) -> tuple[str, int]:
         counters = getattr(self, "_lens_counters", None)
         if counters is None:
             counters = {}
@@ -371,9 +471,20 @@ class FallTemplateBot2026(ForecastBot):
         key = str(getattr(question, "id_of_question", None) or question.question_text)
         idx = counters.get(key, 0)
         counters[key] = idx + 1
-        return _FORECAST_LENSES[idx % len(_FORECAST_LENSES)]
+        return _FORECAST_LENSES[idx % len(_FORECAST_LENSES)], idx
 
-    async def _invoke_default_llm(self, prompt: str) -> str:
+    def _next_lens_instruction(self, question: MetaculusQuestion) -> str:
+        lens_note, _ = self._next_lens_and_slot(question)
+        return lens_note
+
+    async def _invoke_default_llm(
+        self, prompt: str, slot_idx: int | None = None
+    ) -> str:
+        ensemble = getattr(self, "_ensemble_llms", None) or []
+        if slot_idx is not None and ensemble:
+            llm = ensemble[slot_idx % len(ensemble)]
+        else:
+            llm = self.get_llm("default", "llm")
         async with self._get_prediction_limiter():
             interval = max(0.0, float(getattr(self, "_min_llm_call_interval", 0.0)))
             last_ts = float(getattr(self, "_last_default_call_ts", 0.0))
@@ -382,7 +493,7 @@ class FallTemplateBot2026(ForecastBot):
                 if wait > 0.0:
                     await asyncio.sleep(wait)
             try:
-                return await self.get_llm("default", "llm").invoke(prompt)
+                return await llm.invoke(prompt)
             finally:
                 self._last_default_call_ts = time.monotonic()
 
@@ -488,7 +599,7 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str
     ) -> ReasonedPrediction[float]:
-        lens_note = self._next_lens_instruction(question)
+        lens_note, slot_idx = self._next_lens_and_slot(question)
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -507,7 +618,7 @@ class FallTemplateBot2026(ForecastBot):
 
 
             Your research assistant says:
-            {_clip_text(research, 5200)}
+            {_clip_text(research, 5600)}
 
             Today is {self._today_str()}.
 
@@ -526,14 +637,15 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
 
-        return await self._binary_prompt_to_forecast(question, prompt)
+        return await self._binary_prompt_to_forecast(question, prompt, slot_idx=slot_idx)
 
     async def _binary_prompt_to_forecast(
         self,
         question: BinaryQuestion,
         prompt: str,
+        slot_idx: int | None = None,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self._invoke_default_llm(prompt)
+        reasoning = await self._invoke_default_llm(prompt, slot_idx=slot_idx)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         raw_pred = _extract_binary_probability_from_tail(reasoning)
         if raw_pred is None:
@@ -578,7 +690,7 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str
     ) -> ReasonedPrediction[PredictedOptionList]:
-        lens_note = self._next_lens_instruction(question)
+        lens_note, slot_idx = self._next_lens_and_slot(question)
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -598,7 +710,7 @@ class FallTemplateBot2026(ForecastBot):
 
 
             Your research assistant says:
-            {_clip_text(research, 5200)}
+            {_clip_text(research, 5600)}
 
             Today is {self._today_str()}.
 
@@ -620,12 +732,15 @@ class FallTemplateBot2026(ForecastBot):
             Option_N: Probability_N
             """
         )
-        return await self._multiple_choice_prompt_to_forecast(question, prompt)
+        return await self._multiple_choice_prompt_to_forecast(
+            question, prompt, slot_idx=slot_idx
+        )
 
     async def _multiple_choice_prompt_to_forecast(
         self,
         question: MultipleChoiceQuestion,
         prompt: str,
+        slot_idx: int | None = None,
     ) -> ReasonedPrediction[PredictedOptionList]:
         parsing_instructions = clean_indents(
             f"""
@@ -637,7 +752,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self._invoke_default_llm(prompt)
+        reasoning = await self._invoke_default_llm(prompt, slot_idx=slot_idx)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -662,7 +777,7 @@ class FallTemplateBot2026(ForecastBot):
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
-        lens_note = self._next_lens_instruction(question)
+        lens_note, slot_idx = self._next_lens_and_slot(question)
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -680,7 +795,7 @@ class FallTemplateBot2026(ForecastBot):
             Units for answer: {question.unit_of_measure if question.unit_of_measure else "Not stated (please infer this)"}
 
             Your research assistant says:
-            {_clip_text(research, 5200)}
+            {_clip_text(research, 5600)}
 
             Today is {self._today_str()}.
 
@@ -695,9 +810,9 @@ class FallTemplateBot2026(ForecastBot):
             - Always start with a smaller number (more negative if negative) and then increase strictly monotonically (`Percentile 10 < Percentile 20 < Percentile 40 < Percentile 60 < Percentile 80 < Percentile 90`).
 
             Follow disciplined quantitative superforecasting before setting percentiles:
-            (a) Baseline & hard floor/anchor: identify the latest observed value or cumulative year-to-date count from primary sources or FRED data above, plus time remaining until resolution.
+            (a) Baseline & hard floor/anchor: identify the latest observed value or cumulative year-to-date count from Quantitative Market Data, FRED data, or primary sources above, plus time remaining until resolution.
             (b) Status quo & trend extrapolation: what happens if current rate/trend persists over the remaining horizon?
-            (c) Expert / market expectations and historical variance over similar horizons.
+            (c) Empirical & market calibration: whenever "Quantitative Market Data & Empirical Horizon Quantiles" or FRED empirical quantiles appear above, anchor your center and P10-P90 width closely on those empirical quantiles expressed in exact requested Units ({question.unit_of_measure if question.unit_of_measure else "question units"}, e.g. pp = percentage points), adjusting only for concrete scheduled catalysts or regime shifts.
             (d) Tail scenarios & calibration: describe a concrete downside surprise (driving P10/P20) and upside shock (driving P80/P90), ensuring genuinely wide 90/10 intervals to protect log score against unexpected tails.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
@@ -714,38 +829,51 @@ class FallTemplateBot2026(ForecastBot):
             "
             """
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        return await self._numeric_prompt_to_forecast(question, prompt, slot_idx=slot_idx)
 
     async def _numeric_prompt_to_forecast(
         self,
         question: NumericQuestion,
         prompt: str,
+        slot_idx: int | None = None,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._invoke_default_llm(prompt)
+        reasoning = await self._invoke_default_llm(prompt, slot_idx=slot_idx)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a forecast distribution for a numeric question.
-            - This text is trying to answer the numeric question: "{question.question_text}".
-            {self._create_single_distribution_parsing_message(question)}
-            {self._create_resolved_question_parsing_message()}
-            - When parsing the text, please make sure to give the values (the ones assigned to percentiles) in terms of the correct units.
-            - The units for the forecast are: {question.unit_of_measure}
-            - Your work will be shown publicly with these units stated verbatim after the numbers your parse.
-            - As an example, someone else guessed that the answer will be between {question.lower_bound} {question.unit_of_measure} and {question.upper_bound} {question.unit_of_measure}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
-            - If the answer doesn't give the answer in the correct units, you should parse it in the right units. For instance if the answer gives numbers as $500,000,000 and units are "B $" then you should parse the answer as 0.5 (since $500,000,000 is $0.5 billion).
-            - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
-            - Turn any values that are in scientific notation into regular numbers.
-            """
-        )
-        percentile_list: list[Percentile] = await structure_output(
-            reasoning,
-            list[Percentile],
-            model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
-            num_validation_samples=self._structure_output_validation_samples,
-        )
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction: NumericDistribution | None = None
+        fast_percentiles = _extract_numeric_percentiles_from_tail(reasoning, question)
+        if fast_percentiles is not None:
+            try:
+                prediction = NumericDistribution.from_question(fast_percentiles, question)
+            except Exception as exc:
+                logger.warning(
+                    f"Fast numeric percentile parse failed validation for {question.page_url}: {exc}"
+                )
+                prediction = None
+
+        if prediction is None:
+            parsing_instructions = clean_indents(
+                f"""
+                The text given to you is trying to give a forecast distribution for a numeric question.
+                - This text is trying to answer the numeric question: "{question.question_text}".
+                {self._create_single_distribution_parsing_message(question)}
+                {self._create_resolved_question_parsing_message()}
+                - When parsing the text, please make sure to give the values (the ones assigned to percentiles) in terms of the correct units.
+                - The units for the forecast are: {question.unit_of_measure}
+                - Your work will be shown publicly with these units stated verbatim after the numbers your parse.
+                - As an example, someone else guessed that the answer will be between {question.lower_bound} {question.unit_of_measure} and {question.upper_bound} {question.unit_of_measure}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
+                - If the answer doesn't give the answer in the correct units, you should parse it in the right units. For instance if the answer gives numbers as $500,000,000 and units are "B $" then you should parse the answer as 0.5 (since $500,000,000 is $0.5 billion).
+                - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
+                - Turn any values that are in scientific notation into regular numbers.
+                """
+            )
+            percentile_list: list[Percentile] = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=parsing_instructions,
+                num_validation_samples=self._structure_output_validation_samples,
+            )
+            prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -759,7 +887,7 @@ class FallTemplateBot2026(ForecastBot):
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
-        lens_note = self._next_lens_instruction(question)
+        lens_note, slot_idx = self._next_lens_and_slot(question)
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -775,7 +903,7 @@ class FallTemplateBot2026(ForecastBot):
             {_clip_text(question.fine_print, 1000)}
 
             Your research assistant says:
-            {_clip_text(research, 5200)}
+            {_clip_text(research, 5600)}
 
             Today is {self._today_str()}.
 
@@ -809,15 +937,18 @@ class FallTemplateBot2026(ForecastBot):
             "
             """
         )
-        forecast = await self._date_prompt_to_forecast(question, prompt)
+        forecast = await self._date_prompt_to_forecast(
+            question, prompt, slot_idx=slot_idx
+        )
         return forecast
 
     async def _date_prompt_to_forecast(
         self,
         question: DateQuestion,
         prompt: str,
+        slot_idx: int | None = None,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._invoke_default_llm(prompt)
+        reasoning = await self._invoke_default_llm(prompt, slot_idx=slot_idx)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -1004,6 +1135,44 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+async def _forecast_extra_tournament(
+    bot: FallTemplateBot2026,
+    client: MetaculusClient,
+    label: str,
+    tournament_id: str | int,
+    max_questions: int,
+) -> list[ForecastReport | BaseException]:
+    """Fetch and forecast open questions for an extra bot-eligible tournament safely."""
+    try:
+        questions = client.get_all_open_questions_from_tournament(tournament_id)
+    except Exception as exc:
+        logger.warning(
+            f"Skipping extra tournament {label} ({tournament_id}) due to fetch error: {exc}"
+        )
+        return []
+
+    if bot.skip_previously_forecasted_questions:
+        remaining = [
+            q for q in questions if not getattr(q, "already_forecasted", False)
+        ]
+    else:
+        remaining = list(questions)
+
+    remaining.sort(key=_question_close_sort_key)
+    selected = remaining[:max_questions] if max_questions > 0 else remaining
+    if not selected:
+        logger.info(
+            f"No unforecasted open questions remaining in {label} ({tournament_id})."
+        )
+        return []
+
+    logger.info(
+        f"Forecasting {len(selected)}/{len(remaining)} unforecasted questions in "
+        f"{label} ({tournament_id})."
+    )
+    return await bot.forecast_questions(selected, return_exceptions=True)
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
@@ -1014,12 +1183,20 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["tournament", "metaculus_cup", "test_questions"],
+        choices=["tournament", "extra_tournaments", "metaculus_cup", "test_questions"],
         default="tournament",
         help="What to forecast on (default: tournament)",
     )
+    parser.add_argument(
+        "--max-extra-questions",
+        type=int,
+        default=10,
+        help="Max unforecasted questions per extra prize tournament per run (0 = unlimited)",
+    )
     args = parser.parse_args()
-    run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
+    run_mode: Literal[
+        "tournament", "extra_tournaments", "metaculus_cup", "test_questions"
+    ] = args.mode
 
     check_environment(strict=True)
     publish_to_metaculus = True
@@ -1043,12 +1220,14 @@ if __name__ == "__main__":
     )
     template_bot._structure_output_validation_samples = validation_samples
     template_bot._min_llm_call_interval = 0.0 if llms_cfg is None else 3.0
+    template_bot._ensemble_llms = _build_ensemble_llms()
 
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating
     # whenever those rotate seasons.
     TOURNAMENT_URLS = {
         "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
+        "extra_tournaments": "https://www.metaculus.com/tournament/market-pulse-26q4/",
         "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
         "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
     }
@@ -1058,17 +1237,46 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-            )
-        )
         minibench_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
             )
         )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
+        seasonal_tournament_reports = asyncio.run(
+            template_bot.forecast_on_tournament(
+                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+            )
+        )
+        extra_reports: list[ForecastReport | BaseException] = []
+        for label, tid in EXTRA_BOT_PRIZE_TOURNAMENTS:
+            extra_reports.extend(
+                asyncio.run(
+                    _forecast_extra_tournament(
+                        template_bot,
+                        client,
+                        label,
+                        tid,
+                        max_questions=args.max_extra_questions,
+                    )
+                )
+            )
+        forecast_reports = (
+            minibench_reports + seasonal_tournament_reports + extra_reports
+        )
+    elif run_mode == "extra_tournaments":
+        forecast_reports = []
+        for label, tid in EXTRA_BOT_PRIZE_TOURNAMENTS:
+            forecast_reports.extend(
+                asyncio.run(
+                    _forecast_extra_tournament(
+                        template_bot,
+                        client,
+                        label,
+                        tid,
+                        max_questions=args.max_extra_questions,
+                    )
+                )
+            )
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and

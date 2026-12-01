@@ -11,12 +11,15 @@ import ipaddress
 import json
 import logging
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
 
 import requests
+
+from market_data import build_market_data_summary, format_fred_horizon_quantiles
 
 logger = logging.getLogger(__name__)
 
@@ -201,15 +204,26 @@ def fetch_fred_series(
             break
 
     blocks: list[str] = []
+    fred_headers = {**_HTTP_HEADERS, "Connection": "close"}
     for sid in valid_ids:
         try:
-            resp = requests.get(
-                "https://fred.stlouisfed.org/graph/fredgraph.csv",
-                params={"id": sid},
-                headers=_HTTP_HEADERS,
-                timeout=10,
-            )
-            resp.raise_for_status()
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = requests.get(
+                        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+                        params={"id": sid},
+                        headers=fred_headers,
+                        timeout=10,
+                    )
+                    resp.raise_for_status()
+                    break
+                except requests.RequestException as exc:
+                    if attempt == 0:
+                        time.sleep(0.8)
+                        continue
+                    raise exc
+            assert resp is not None
             reader = csv.reader(io.StringIO(resp.text))
             next(reader, None)  # skip header
             rows: list[tuple[str, float]] = []
@@ -238,7 +252,11 @@ def fetch_fred_series(
                     delta_str = f" (latest delta: {diff:+g}, {pct:+.2f}%)"
                 else:
                     delta_str = f" (latest delta: {diff:+g})"
-            blocks.append(f"- FRED {sid}: {obs_str}{delta_str}")
+            entry = f"- FRED {sid}: {obs_str}{delta_str}"
+            q_line = format_fred_horizon_quantiles(sid, rows, horizon_obs=10)
+            if q_line:
+                entry += f"\n{q_line}"
+            blocks.append(entry)
         except Exception as exc:
             logger.debug(f"FRED fetch failed ({sid}): {exc}")
     return "\n".join(blocks)
@@ -435,7 +453,7 @@ async def build_free_research_report(
     background_info: str,
     planner_llm: Any | None = None,
     as_of_date: str | None = None,
-    max_total_chars: int = 5200,
+    max_total_chars: int = 5600,
 ) -> str:
     """Build a multi-source zero-cost research dossier with strict point-in-time safety."""
     plan = await _plan_queries(question_text, resolution_criteria, planner_llm)
@@ -446,6 +464,13 @@ async def build_free_research_report(
             fred_ids.append(m.upper())
 
     tasks: dict[str, asyncio.Future[str] | Any] = {
+        "market_quant": asyncio.to_thread(
+            build_market_data_summary,
+            question_text,
+            resolution_criteria,
+            fine_print,
+            as_of_date,
+        ),
         "news": asyncio.to_thread(
             fetch_google_news_rss, plan["news_queries"], as_of_date
         ),
@@ -477,6 +502,11 @@ async def build_free_research_report(
         if outputs.get(f"url_{i}")
     ]
     ordered_sections: list[str] = []
+    if outputs.get("market_quant"):
+        ordered_sections.append(
+            "### Quantitative Market Data & Empirical Horizon Quantiles\n"
+            + outputs["market_quant"][:1300]
+        )
     if url_blocks:
         ordered_sections.append(
             "### Primary Resolution / Reference Pages\n"
@@ -484,7 +514,7 @@ async def build_free_research_report(
         )
     if outputs.get("fred"):
         ordered_sections.append(
-            "### Official Macro Data (FRED)\n" + outputs["fred"][:600]
+            "### Official Macro Data (FRED)\n" + outputs["fred"][:950]
         )
     if outputs.get("markets"):
         ordered_sections.append(
