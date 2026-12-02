@@ -231,46 +231,69 @@ def _aggregate_multiple_choice_log_pool(
 
 
 def _build_ensemble_llms() -> list[GeneralLlm]:
-    """Return 3 heterogeneous free LLMs (Gemini + Groq) aligned with _FORECAST_LENSES."""
+    """Return 3 cross-family free LLMs (OpenAI + Alibaba + Google) aligned with _FORECAST_LENSES."""
     if any(is_real_env(k) for k in _PAID_LLM_ENV_VARS):
         return []
-    if not (is_real_env("GEMINI_API_KEY") and is_real_env("GROQ_API_KEY")):
-        return []
-    return [
-        GeneralLlm(
-            model="gemini/gemini-3.6-flash",
-            timeout=90,
-            allowed_tries=4,
-            fallbacks=[
-                "gemini/gemini-3-flash-preview",
-                "gemini/gemini-3.8-flash",
-                "gemini/gemini-3.5-flash-lite",
-                "groq/openai/gpt-oss-120b",
-                "groq/openai/gpt-oss-20b",
-            ],
-        ),
-        GeneralLlm(
-            model="groq/openai/gpt-oss-120b",
-            timeout=90,
-            allowed_tries=4,
-            fallbacks=[
-                "groq/openai/gpt-oss-20b",
-                "gemini/gemini-3.6-flash",
-                "gemini/gemini-3.5-flash-lite",
-            ],
-        ),
-        GeneralLlm(
-            model="gemini/gemini-3-flash-preview",
-            timeout=90,
-            allowed_tries=4,
-            fallbacks=[
-                "gemini/gemini-3.6-flash",
-                "gemini/gemini-3.8-flash",
-                "groq/openai/gpt-oss-120b",
-                "gemini/gemini-3.5-flash-lite",
-            ],
-        ),
-    ]
+    has_gemini = is_real_env("GEMINI_API_KEY")
+    has_groq = is_real_env("GROQ_API_KEY")
+    if has_gemini and has_groq:
+        return [
+            GeneralLlm(
+                model="groq/openai/gpt-oss-120b",
+                timeout=60,
+                allowed_tries=2,
+                fallbacks=[
+                    "gemini/gemini-3.5-flash-lite",
+                    "groq/qwen/qwen3.8-27b",
+                    "groq/openai/gpt-oss-20b",
+                ],
+            ),
+            GeneralLlm(
+                model="groq/qwen/qwen3.8-27b",
+                timeout=60,
+                allowed_tries=2,
+                max_tokens=850,
+                fallbacks=[
+                    "groq/openai/gpt-oss-120b",
+                    "gemini/gemini-3.5-flash-lite",
+                    "groq/openai/gpt-oss-20b",
+                ],
+            ),
+            GeneralLlm(
+                model="gemini/gemini-3.6-flash",
+                timeout=60,
+                allowed_tries=2,
+                fallbacks=[
+                    "gemini/gemini-3.5-flash-lite",
+                    "groq/openai/gpt-oss-120b",
+                    "groq/qwen/qwen3.8-27b",
+                    "groq/openai/gpt-oss-20b",
+                ],
+            ),
+        ]
+    if has_groq:
+        return [
+            GeneralLlm(
+                model="groq/openai/gpt-oss-120b",
+                timeout=60,
+                allowed_tries=2,
+                fallbacks=["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"],
+            ),
+            GeneralLlm(
+                model="groq/qwen/qwen3.8-27b",
+                timeout=60,
+                allowed_tries=2,
+                max_tokens=850,
+                fallbacks=["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"],
+            ),
+            GeneralLlm(
+                model="groq/openai/gpt-oss-120b",
+                timeout=60,
+                allowed_tries=2,
+                fallbacks=["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"],
+            ),
+        ]
+    return []
 
 
 def _build_runtime_config() -> tuple[
@@ -292,39 +315,50 @@ def _build_runtime_config() -> tuple[
 
     if is_real_env("GEMINI_API_KEY"):
         has_groq = is_real_env("GROQ_API_KEY")
-        default_fallbacks = [
-            "gemini/gemini-3-flash-preview",
-            "gemini/gemini-3.8-flash",
-            "gemini/gemini-3.5-flash-lite",
-            "gemini/gemini-3.1-flash-lite",
-        ]
-        lite_fallbacks = ["gemini/gemini-3.1-flash-lite"]
+        lite_fallbacks: list[str] = []
         if has_groq:
-            default_fallbacks.extend(
-                ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]
-            )
+            default_model = "groq/openai/gpt-oss-120b"
+            default_fallbacks = [
+                "gemini/gemini-3.5-flash-lite",
+                "groq/qwen/qwen3.8-27b",
+                "gemini/gemini-3.6-flash",
+                "gemini/gemini-3-flash-preview",
+                "gemini/gemini-3.8-flash",
+                "groq/openai/gpt-oss-20b",
+            ]
             lite_fallbacks.extend(
-                ["groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"]
+                [
+                    "groq/openai/gpt-oss-20b",
+                    "groq/qwen/qwen3.8-27b",
+                    "groq/openai/gpt-oss-120b",
+                ]
             )
+        else:
+            default_model = "gemini/gemini-3.6-flash"
+            default_fallbacks = [
+                "gemini/gemini-3.5-flash-lite",
+                "gemini/gemini-3-flash-preview",
+                "gemini/gemini-3.8-flash",
+            ]
         return (
             {
                 "default": GeneralLlm(
-                    model="gemini/gemini-3.6-flash",
-                    timeout=90,
-                    allowed_tries=4,
+                    model=default_model,
+                    timeout=60,
+                    allowed_tries=2,
                     fallbacks=default_fallbacks,
                 ),
                 "summarizer": GeneralLlm(
                     model="gemini/gemini-3.5-flash-lite",
                     timeout=60,
-                    allowed_tries=4,
+                    allowed_tries=2,
                     fallbacks=lite_fallbacks,
                 ),
                 "researcher": researcher,
                 "parser": GeneralLlm(
                     model="gemini/gemini-3.5-flash-lite",
                     timeout=60,
-                    allowed_tries=4,
+                    allowed_tries=2,
                     fallbacks=list(lite_fallbacks),
                 ),
             },
@@ -338,22 +372,22 @@ def _build_runtime_config() -> tuple[
             {
                 "default": GeneralLlm(
                     model="groq/openai/gpt-oss-120b",
-                    timeout=90,
-                    allowed_tries=4,
-                    fallbacks=["groq/openai/gpt-oss-20b"],
+                    timeout=60,
+                    allowed_tries=2,
+                    fallbacks=["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"],
                 ),
                 "summarizer": GeneralLlm(
                     model="groq/openai/gpt-oss-20b",
                     timeout=60,
-                    allowed_tries=4,
-                    fallbacks=["groq/openai/gpt-oss-120b"],
+                    allowed_tries=2,
+                    fallbacks=["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"],
                 ),
                 "researcher": researcher,
                 "parser": GeneralLlm(
                     model="groq/openai/gpt-oss-20b",
                     timeout=60,
-                    allowed_tries=4,
-                    fallbacks=["groq/openai/gpt-oss-120b"],
+                    allowed_tries=2,
+                    fallbacks=["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"],
                 ),
             },
             3,
@@ -1219,8 +1253,10 @@ if __name__ == "__main__":
         llms=llms_cfg,
     )
     template_bot._structure_output_validation_samples = validation_samples
-    template_bot._min_llm_call_interval = 0.0 if llms_cfg is None else 3.0
     template_bot._ensemble_llms = _build_ensemble_llms()
+    template_bot._min_llm_call_interval = (
+        0.0 if llms_cfg is None else (1.5 if template_bot._ensemble_llms else 3.0)
+    )
 
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating

@@ -3,7 +3,8 @@ name: Forecast on new AI tournament questions
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 * * * *" # hourly off the hour (3 attempts per 3-hour window, less GitHub cron throttling)
+    - cron: "11 * * * *"
+    - cron: "41 * * * *" # staggered off-peak half-hourly crons (free GitHub cron redundancy)
 
 # Add concurrency group to prevent parallel runs
 concurrency:
