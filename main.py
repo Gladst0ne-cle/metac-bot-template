@@ -4,10 +4,11 @@ import logging
 import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Sequence
 
 import dotenv
+import numpy as np
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -53,9 +54,9 @@ logger = logging.getLogger(__name__)
 
 _PAID_LLM_ENV_VARS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 
-EXTRA_BOT_PRIZE_TOURNAMENTS: tuple[tuple[str, str | int], ...] = (
-    ("market_pulse", "market-pulse-26q4"),
-    ("animal_futures", 33016),
+EXTRA_BOT_PRIZE_TOURNAMENTS: tuple[tuple[str, str | int, float], ...] = (
+    ("market_pulse", "market-pulse-26q4", 30.0),
+    ("animal_futures", 33016, 0.0),
 )
 
 _FORECAST_LENSES: tuple[str, str, str] = (
@@ -228,6 +229,100 @@ def _aggregate_multiple_choice_log_pool(
             for name, p in zip(option_names, probs)
         ]
     )
+
+
+def _aggregate_numeric_linear_pool(
+    predictions: list[NumericDistribution],
+    question: NumericQuestion | DateQuestion,
+) -> NumericDistribution:
+    """Linear opinion pool (pointwise CDF mean) preserving ensemble tail diversity."""
+    if not predictions:
+        raise ValueError("Cannot aggregate empty list of numeric predictions")
+    cdfs = [pred.get_cdf() for pred in predictions]
+    if not cdfs or not cdfs[0]:
+        raise ValueError("Empty CDF in numeric predictions")
+    x_axis = [p.value for p in cdfs[0]]
+    cdf_matrix: list[list[float]] = []
+    for cdf in cdfs:
+        if len(cdf) != len(x_axis):
+            raise ValueError("Inconsistent CDF lengths across numeric samples")
+        row_probs: list[float] = []
+        for idx, pt in enumerate(cdf):
+            if pt.value != x_axis[idx]:
+                raise ValueError("X axis mismatch across numeric samples")
+            if not math.isfinite(float(pt.percentile)):
+                raise ValueError("Non-finite CDF probability in numeric sample")
+            row_probs.append(float(pt.percentile))
+        cdf_matrix.append(row_probs)
+
+    mean_probs = np.mean(np.array(cdf_matrix, dtype=float), axis=0)
+    mean_probs = np.clip(mean_probs, 0.0, 1.0)
+    mean_probs = np.maximum.accumulate(mean_probs)
+    mean_cdf = [
+        Percentile(value=v, percentile=float(p))
+        for v, p in zip(x_axis, mean_probs.tolist())
+    ]
+    return NumericDistribution.from_question(mean_cdf, question)
+
+
+def _to_utc_datetime(dt: datetime | None) -> datetime | None:
+    """Normalize stdlib or Pendulum datetimes to a pure UTC stdlib datetime."""
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is None:
+        return datetime(
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second,
+            dt.microsecond,
+            tzinfo=timezone.utc,
+        )
+    return datetime.fromtimestamp(dt.timestamp(), tz=timezone.utc)
+
+
+def _last_forecast_timestamp(question: MetaculusQuestion) -> datetime | None:
+    """Extract UTC timestamp of the bot's latest forecast on this question, if any."""
+    previous = getattr(question, "previous_forecasts", None)
+    if previous:
+        ts = _to_utc_datetime(getattr(previous[-1], "timestamp", None))
+        if ts is not None:
+            return ts
+    api_q = (getattr(question, "api_json", None) or {}).get("question") or {}
+    latest = (api_q.get("my_forecasts") or {}).get("latest") or {}
+    start_time = latest.get("start_time")
+    if isinstance(start_time, (int, float)) and math.isfinite(float(start_time)):
+        return datetime.fromtimestamp(float(start_time), tz=timezone.utc)
+    return None
+
+
+def _is_due_for_spot_refresh(
+    question: MetaculusQuestion,
+    refresh_window_hours: float,
+    min_age_hours: float = 24.0,
+    now: datetime | None = None,
+) -> bool:
+    """Return True once inside the near-close window for spot-scored questions."""
+    if refresh_window_hours <= 0.0 or not getattr(question, "already_forecasted", False):
+        return False
+    close_utc = _to_utc_datetime(getattr(question, "close_time", None))
+    if close_utc is None:
+        return False
+    cur = _to_utc_datetime(now) if now is not None else datetime.now(timezone.utc)
+    assert cur is not None
+
+    hours_to_close = (close_utc - cur).total_seconds() / 3600.0
+    if not (0.15 < hours_to_close <= refresh_window_hours):
+        return False
+
+    last_dt = _last_forecast_timestamp(question)
+    if last_dt is None:
+        return False
+    age_hours = (cur - last_dt).total_seconds() / 3600.0
+    window_start = close_utc - timedelta(hours=refresh_window_hours)
+    return age_hours >= min_age_hours and last_dt < window_start
 
 
 def _build_ensemble_llms() -> list[GeneralLlm]:
@@ -544,6 +639,13 @@ class FallTemplateBot2026(ForecastBot):
             except ValueError as exc:
                 logger.warning(
                     f"Falling back to default MC aggregation for {question.page_url}: {exc}"
+                )
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            try:
+                return _aggregate_numeric_linear_pool(predictions, question)  # type: ignore[arg-type]
+            except ValueError as exc:
+                logger.warning(
+                    f"Falling back to default numeric aggregation for {question.page_url}: {exc}"
                 )
         return await super()._aggregate_predictions(predictions, question)
 
@@ -1175,8 +1277,9 @@ async def _forecast_extra_tournament(
     label: str,
     tournament_id: str | int,
     max_questions: int,
+    spot_refresh_window_hours: float = 0.0,
 ) -> list[ForecastReport | BaseException]:
-    """Fetch and forecast open questions for an extra bot-eligible tournament safely."""
+    """Fetch, forecast unforecasted, and optionally spot-refresh near-close questions."""
     try:
         questions = client.get_all_open_questions_from_tournament(tournament_id)
     except Exception as exc:
@@ -1186,25 +1289,63 @@ async def _forecast_extra_tournament(
         return []
 
     if bot.skip_previously_forecasted_questions:
-        remaining = [
+        unforecasted = [
             q for q in questions if not getattr(q, "already_forecasted", False)
         ]
+        due_refresh = (
+            [
+                q
+                for q in questions
+                if _is_due_for_spot_refresh(q, spot_refresh_window_hours)
+            ]
+            if spot_refresh_window_hours > 0.0
+            else []
+        )
     else:
-        remaining = list(questions)
+        unforecasted = list(questions)
+        due_refresh = []
 
-    remaining.sort(key=_question_close_sort_key)
-    selected = remaining[:max_questions] if max_questions > 0 else remaining
-    if not selected:
+    unforecasted.sort(key=_question_close_sort_key)
+    due_refresh.sort(key=_question_close_sort_key)
+
+    if max_questions > 0:
+        selected_new = unforecasted[:max_questions]
+        remaining_budget = max(0, max_questions - len(selected_new))
+        selected_refresh = due_refresh[:remaining_budget]
+    else:
+        selected_new = unforecasted
+        selected_refresh = due_refresh
+
+    if not selected_new and not selected_refresh:
         logger.info(
             f"No unforecasted open questions remaining in {label} ({tournament_id})."
         )
         return []
 
-    logger.info(
-        f"Forecasting {len(selected)}/{len(remaining)} unforecasted questions in "
-        f"{label} ({tournament_id})."
-    )
-    return await bot.forecast_questions(selected, return_exceptions=True)
+    reports: list[ForecastReport | BaseException] = []
+    if selected_new:
+        logger.info(
+            f"Forecasting {len(selected_new)}/{len(unforecasted)} unforecasted questions in "
+            f"{label} ({tournament_id})."
+        )
+        reports.extend(
+            await bot.forecast_questions(selected_new, return_exceptions=True)
+        )
+    if selected_refresh:
+        logger.info(
+            f"Spot-refreshing {len(selected_refresh)}/{len(due_refresh)} near-close questions in "
+            f"{label} ({tournament_id})."
+        )
+        orig_skip = bot.skip_previously_forecasted_questions
+        bot.skip_previously_forecasted_questions = False
+        try:
+            reports.extend(
+                await bot.forecast_questions(selected_refresh, return_exceptions=True)
+            )
+        finally:
+            bot.skip_previously_forecasted_questions = orig_skip
+
+    return reports
 
 
 if __name__ == "__main__":
@@ -1284,7 +1425,7 @@ if __name__ == "__main__":
             )
         )
         extra_reports: list[ForecastReport | BaseException] = []
-        for label, tid in EXTRA_BOT_PRIZE_TOURNAMENTS:
+        for label, tid, refresh_hrs in EXTRA_BOT_PRIZE_TOURNAMENTS:
             extra_reports.extend(
                 asyncio.run(
                     _forecast_extra_tournament(
@@ -1293,6 +1434,7 @@ if __name__ == "__main__":
                         label,
                         tid,
                         max_questions=args.max_extra_questions,
+                        spot_refresh_window_hours=refresh_hrs,
                     )
                 )
             )
@@ -1301,7 +1443,7 @@ if __name__ == "__main__":
         )
     elif run_mode == "extra_tournaments":
         forecast_reports = []
-        for label, tid in EXTRA_BOT_PRIZE_TOURNAMENTS:
+        for label, tid, refresh_hrs in EXTRA_BOT_PRIZE_TOURNAMENTS:
             forecast_reports.extend(
                 asyncio.run(
                     _forecast_extra_tournament(
@@ -1310,6 +1452,7 @@ if __name__ == "__main__":
                         label,
                         tid,
                         max_questions=args.max_extra_questions,
+                        spot_refresh_window_hours=refresh_hrs,
                     )
                 )
             )
