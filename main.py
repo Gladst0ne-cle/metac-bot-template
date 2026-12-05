@@ -182,13 +182,90 @@ def _aggregate_binary_log_odds(
     return max(clip_min, min(clip_max, pooled))
 
 
+def _align_multiple_choice_options(
+    pred_list: PredictedOptionList,
+    expected_options: Sequence[str],
+) -> PredictedOptionList:
+    """Align parsed multiple-choice options to canonical names, filling omitted 0% options."""
+    canonical = list(expected_options)
+    n_opts = len(canonical)
+    if n_opts == 0:
+        raise ValueError("Multiple-choice question has no expected options")
+
+    exact_map: dict[str, float] = {}
+    norm_map: dict[str, float] = {}
+    for opt in pred_list.predicted_options:
+        try:
+            prob = float(opt.probability)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(prob):
+            continue
+        prob = max(0.0, prob)
+        exact_map[opt.option_name] = exact_map.get(opt.option_name, 0.0) + prob
+        norm_key = re.sub(r"\s+", " ", opt.option_name.strip()).lower()
+        norm_map[norm_key] = norm_map.get(norm_key, 0.0) + prob
+
+    raw_probs: list[float] = []
+    matched = 0
+    for name in canonical:
+        if name in exact_map:
+            raw_probs.append(exact_map[name])
+            matched += 1
+        else:
+            norm_key = re.sub(r"\s+", " ", name.strip()).lower()
+            if norm_key in norm_map:
+                raw_probs.append(norm_map[norm_key])
+                matched += 1
+            else:
+                raw_probs.append(0.0)
+
+    total = sum(raw_probs)
+    if matched == 0 or total <= 0.0 or not math.isfinite(total):
+        raise ValueError(
+            "Parsed multiple-choice options did not match any expected option with positive probability"
+        )
+
+    floor = 0.001
+    if floor * n_opts < 1.0:
+        probs = PredictedOptionList._normalize_with_minimum(
+            raw_probs, minimum_probability=floor
+        )
+    else:
+        probs = [p / total for p in raw_probs]
+
+    return PredictedOptionList(
+        predicted_options=[
+            PredictedOption(option_name=name, probability=p)
+            for name, p in zip(canonical, probs)
+        ]
+    )
+
+
 def _aggregate_multiple_choice_log_pool(
     predictions: list[PredictedOptionList],
+    expected_options: Sequence[str] | None = None,
 ) -> PredictedOptionList:
     """Geometric-mean (logarithmic opinion pool) aggregation across multiple-choice samples."""
     if not predictions:
         raise ValueError("Cannot aggregate empty list of multiple-choice predictions")
-    option_names = [opt.option_name for opt in predictions[0].predicted_options]
+
+    working_preds = predictions
+    if expected_options is not None:
+        canonical = list(expected_options)
+        if not canonical:
+            raise ValueError("Multiple-choice question has no expected options")
+        aligned: list[PredictedOptionList] = []
+        for pred_list in predictions:
+            try:
+                aligned.append(_align_multiple_choice_options(pred_list, canonical))
+            except ValueError as exc:
+                logger.warning(f"Dropping unaligned multiple-choice sample: {exc}")
+        if not aligned:
+            raise ValueError("All multiple-choice samples failed option alignment")
+        working_preds = aligned
+
+    option_names = [opt.option_name for opt in working_preds[0].predicted_options]
     if not option_names:
         raise ValueError("Multiple-choice prediction has no options")
     expected_set = set(option_names)
@@ -196,7 +273,7 @@ def _aggregate_multiple_choice_log_pool(
         raise ValueError("Duplicate option names in multiple-choice prediction")
 
     maps: list[dict[str, float]] = []
-    for pred_list in predictions:
+    for pred_list in working_preds:
         if len(pred_list.predicted_options) != len(option_names):
             raise ValueError("Inconsistent option counts across samples")
         opt_map = {opt.option_name: opt.probability for opt in pred_list.predicted_options}
@@ -635,7 +712,9 @@ class FallTemplateBot2026(ForecastBot):
             return _aggregate_binary_log_odds([float(p) for p in predictions])
         if isinstance(question, MultipleChoiceQuestion):
             try:
-                return _aggregate_multiple_choice_log_pool(predictions)  # type: ignore[arg-type]
+                return _aggregate_multiple_choice_log_pool(
+                    predictions, expected_options=question.options  # type: ignore[arg-type]
+                )
             except ValueError as exc:
                 logger.warning(
                     f"Falling back to default MC aggregation for {question.page_url}: {exc}"
@@ -896,6 +975,9 @@ class FallTemplateBot2026(ForecastBot):
             model=self.get_llm("parser", "llm"),
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
+        )
+        predicted_option_list = _align_multiple_choice_options(
+            predicted_option_list, question.options
         )
 
         logger.info(
