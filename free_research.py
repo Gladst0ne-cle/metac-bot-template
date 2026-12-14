@@ -410,6 +410,7 @@ async def _plan_queries(
         "market_query": " ".join(fb.split()[:6]),
         "wiki_query": " ".join(fb.split()[:5]),
         "fred_series_ids": [],
+        "equity_query": "",
     }
     if planner_llm is None:
         return default_plan
@@ -417,11 +418,15 @@ async def _plan_queries(
     prompt = (
         "Extract crisp English search queries for researching this forecasting question.\n"
         "Return ONLY valid JSON with keys:\n"
-        '- "news_queries": list of 2 or 3 short focused keyword search strings (3-7 words each)\n'
+        '- "news_queries": list of 2 or 3 short focused keyword search strings (3-7 words each). '
+        'For officeholder/incumbent status questions ("still serving", "exercising the duties", "remain"), '
+        "make one query explicitly target breaking status changes (e.g. \"<person/role> resign OR impeached OR suspended OR removed\").\n"
         '- "market_query": 2-5 word query for Polymarket/Manifold\n'
         '- "wiki_query": 2-5 word entity/topic for Wikipedia\n'
         '- "fred_series_ids": list of 0-2 exact uppercase FRED series IDs if macroeconomic '
-        "(e.g. DFF, CPIAUCSL, UNRATE, GDP), else []\n\n"
+        "(e.g. DFF, CPIAUCSL, UNRATE, GDP), else []\n"
+        '- "equity_query": exact company name or ticker ONLY if the question asks about a public stock/ETF/share price '
+        '(e.g. "Swara Baby Products", "SPCX"), else ""\n\n'
         f"Question: {question_text}\n"
         f"Resolution criteria: {resolution_criteria[:600]}"
     )
@@ -440,6 +445,7 @@ async def _plan_queries(
             "fred_series_ids": [
                 str(x).strip().upper() for x in (parsed.get("fred_series_ids") or [])
             ][:2],
+            "equity_query": str(parsed.get("equity_query") or "").strip()[:80],
         }
     except Exception as exc:
         logger.debug(f"Query planner fell back to heuristic query: {exc}")
@@ -463,6 +469,7 @@ async def build_free_research_report(
         if m.upper() not in fred_ids:
             fred_ids.append(m.upper())
 
+    equity_hint = str(plan.get("equity_query") or "") if as_of_date is None else ""
     tasks: dict[str, asyncio.Future[str] | Any] = {
         "market_quant": asyncio.to_thread(
             build_market_data_summary,
@@ -470,6 +477,8 @@ async def build_free_research_report(
             resolution_criteria,
             fine_print,
             as_of_date,
+            1300,
+            equity_hint,
         ),
         "news": asyncio.to_thread(
             fetch_google_news_rss, plan["news_queries"], as_of_date

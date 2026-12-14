@@ -77,6 +77,32 @@ _TEXT_DATE_RE = re.compile(
 _ADDITIVE_LEVEL_TICKERS = frozenset({"^VIX", "^TNX"})
 _PERCENTILES = [10, 20, 40, 60, 80, 90]
 
+_EXCHANGE_SUFFIXES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"\bNSE\b", re.I), (".NS",)),
+    (re.compile(r"\bBSE\b", re.I), (".BO",)),
+    (re.compile(r"\bKRX\b|\bKOSPI\b|\bKOSDAQ\b", re.I), (".KS", ".KQ")),
+    (re.compile(r"\bTSE\b|\bTokyo\b", re.I), (".T",)),
+    (re.compile(r"\bLSE\b|\bLondon\b", re.I), (".L",)),
+    (re.compile(r"\bHKEX\b|\bHong Kong\b", re.I), (".HK",)),
+    (re.compile(r"\bTSX\b", re.I), (".TO",)),
+)
+_EQUITY_HINT_WORDS_RE = re.compile(
+    r"\b(?:share|shares|stock|closing price|close above|close below|ETF|NYSE|NASDAQ|NSE|BSE)\b",
+    re.I,
+)
+_PAREN_TICKER_RE = re.compile(r"\(([A-Z]{2,6}(?:\.[A-Z]{1,3})?)\)")
+_EQUITY_CLOSE_RE = re.compile(
+    r"Will\s+([A-Z][A-Za-z0-9&.\-\s]{2,45}?)\s+(?:stock\s+|shares?\s+)?close\s+(?:above|below)\b"
+)
+_EQUITY_PRICE_RE = re.compile(
+    r"What will\s+([A-Z][A-Za-z0-9&.\-\s]{2,45}?)(?:'s)?\s+(?:closing|stock|share)\s+price\b"
+)
+_PRICE_THRESHOLD_RE = re.compile(
+    r"\b(?:close|finish|end|trade|be)\s+(above|below|over|under)\s+"
+    r"(?:[₹$€£¥]|USD|INR|EUR|GBP|JPY)?\s*([\d,]+(?:\.\d+)?)",
+    re.I,
+)
+
 
 def _append_unique(dst: list[str], ticker: str) -> None:
     if ticker and ticker not in dst:
@@ -462,7 +488,96 @@ def _summarize_intraday_max(sym: str, bars: list[Bar], horizon: int) -> list[str
     return lines
 
 
-def _summarize_single_asset(sym: str, bars: list[Bar], horizon: int) -> list[str]:
+def search_yahoo_ticker(query: str, hint_text: str = "") -> str | None:
+    """Resolve an equity or ETF query to a Yahoo Finance symbol using exchange hints."""
+    q = (query or "").strip()[:80]
+    if not q:
+        return None
+    for attempt in range(2):
+        try:
+            resp = requests.get(
+                "https://query1.finance.yahoo.com/v1/finance/search",
+                params={"q": q, "quotesCount": 5, "newsCount": 0},
+                headers=_YAHOO_HEADERS,
+                timeout=8,
+            )
+            resp.raise_for_status()
+            quotes = resp.json().get("quotes") or []
+            candidates = [
+                str(item.get("symbol") or "").strip().upper()
+                for item in quotes
+                if item.get("quoteType")
+                in ("EQUITY", "ETF", "INDEX", "FUTURE", "CRYPTOCURRENCY")
+                and str(item.get("symbol") or "").strip()
+            ]
+            if not candidates:
+                return None
+            for hint_re, suffixes in _EXCHANGE_SUFFIXES:
+                if hint_re.search(hint_text or ""):
+                    for sym in candidates:
+                        if any(sym.endswith(sfx) for sfx in suffixes):
+                            return sym
+            return candidates[0]
+        except Exception as exc:
+            logger.debug(f"Yahoo ticker search failed ({q}, attempt={attempt + 1}): {exc}")
+            if attempt == 0:
+                time.sleep(0.8)
+    return None
+
+
+def _extract_equity_query_heuristic(question_text: str) -> str:
+    """Extract an equity ticker or company query only for explicit stock/price questions."""
+    txt = (question_text or "").strip()
+    if not txt:
+        return ""
+    if _EQUITY_HINT_WORDS_RE.search(txt):
+        m_paren = _PAREN_TICKER_RE.search(txt)
+        if m_paren and m_paren.group(1) not in ("USD", "EUR", "INR", "GBP", "JPY", "UTC"):
+            return m_paren.group(1)
+    m_close = _EQUITY_CLOSE_RE.search(txt)
+    if m_close:
+        return re.sub(r"\s+", " ", m_close.group(1)).strip()
+    m_price = _EQUITY_PRICE_RE.search(txt)
+    if m_price:
+        return re.sub(r"\s+", " ", m_price.group(1)).strip()
+    return ""
+
+
+def _extract_price_threshold(question_text: str) -> tuple[str, float] | None:
+    """Parse binary price threshold like 'close above ₹111' -> ('above', 111.0)."""
+    m = _PRICE_THRESHOLD_RE.search(question_text or "")
+    if not m:
+        return None
+    direction = m.group(1).lower()
+    if direction == "over":
+        direction = "above"
+    elif direction == "under":
+        direction = "below"
+    try:
+        val = float(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return (direction, val)
+
+
+def _format_threshold_gap_line(
+    last_c: float, fmt: str, direction: str, target_val: float, n_bars: int
+) -> str:
+    pct_move = ((target_val / last_c) - 1.0) * 100.0
+    return (
+        f"  Target threshold {direction} {target_val:g} vs spot {format(last_c, fmt)}: "
+        f"requires {pct_move:+.1f}% move (short history N={n_bars}; no empirical quantiles)"
+    )
+
+
+def _summarize_single_asset(
+    sym: str,
+    bars: list[Bar],
+    horizon: int,
+    threshold: tuple[str, float] | None = None,
+) -> list[str]:
     if not bars:
         return []
     last_d, _, _, _, last_c = bars[-1]
@@ -470,7 +585,10 @@ def _summarize_single_asset(sym: str, bars: list[Bar], horizon: int) -> list[str
     fmt = f".{digits}f"
 
     if len(bars) == 1:
-        return [f"- {sym} live spot snapshot ({last_d}): spot={format(last_c, fmt)}"]
+        lines = [f"- {sym} live spot snapshot ({last_d}): spot={format(last_c, fmt)}"]
+        if threshold is not None and last_c > 1e-12:
+            lines.append(_format_threshold_gap_line(last_c, fmt, threshold[0], threshold[1], 1))
+        return lines
 
     closes = np.array([b[4] for b in bars], dtype=float)
     highs = np.array([b[2] for b in bars], dtype=float)
@@ -498,6 +616,12 @@ def _summarize_single_asset(sym: str, bars: list[Bar], horizon: int) -> list[str
     ]
 
     if len(closes) < max(25, horizon + 10):
+        if threshold is not None and last_c > 1e-12:
+            lines.append(
+                _format_threshold_gap_line(
+                    last_c, fmt, threshold[0], threshold[1], len(bars)
+                )
+            )
         return lines
 
     if sym in _ADDITIVE_LEVEL_TICKERS:
@@ -516,6 +640,17 @@ def _summarize_single_asset(sym: str, bars: list[Bar], horizon: int) -> list[str
                 digits=digits,
             )
         )
+        if threshold is not None:
+            direction, target_val = threshold
+            emp_prob = float(
+                np.mean(anchored > target_val)
+                if direction == "above"
+                else np.mean(anchored < target_val)
+            )
+            lines.append(
+                f"  Empirical {horizon}-bar probability of closing {direction} {target_val:g} "
+                f"(from current {format(last_c, fmt)}, N={len(anchored)}): {emp_prob * 100.0:.1f}%"
+            )
     return lines
 
 
@@ -525,9 +660,20 @@ def build_market_data_summary(
     fine_print: str = "",
     as_of_date: str | None = None,
     max_chars: int = 1300,
+    extra_equity_query: str = "",
 ) -> str:
     """Build point-in-time-safe market OHLCV summary and empirical horizon quantiles."""
     tickers = extract_market_tickers(question_text, resolution_criteria, fine_print)
+    if not tickers and as_of_date is None:
+        eq_q = (extra_equity_query or "").strip() or _extract_equity_query_heuristic(
+            question_text
+        )
+        if eq_q:
+            resolved = search_yahoo_ticker(
+                eq_q, hint_text=f"{question_text}\n{resolution_criteria}"
+            )
+            if resolved:
+                tickers = [resolved]
     if not tickers:
         return ""
 
@@ -572,8 +718,13 @@ def build_market_data_summary(
     elif _INTRADAY_MAX_RE.search(combined) and tickers[0] in bars_by_ticker:
         lines.extend(_summarize_intraday_max(tickers[0], bars_by_ticker[tickers[0]], horizon))
     else:
+        threshold = _extract_price_threshold(question_text)
         for sym in tickers:
             if sym in bars_by_ticker:
-                lines.extend(_summarize_single_asset(sym, bars_by_ticker[sym], horizon))
+                lines.extend(
+                    _summarize_single_asset(
+                        sym, bars_by_ticker[sym], horizon, threshold=threshold
+                    )
+                )
 
     return "\n".join(lines)[:max_chars]

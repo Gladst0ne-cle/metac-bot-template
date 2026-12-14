@@ -167,17 +167,18 @@ def _extract_numeric_percentiles_from_tail(
 
 def _aggregate_binary_log_odds(
     predictions: list[float],
-    clip_min: float = 0.015,
-    clip_max: float = 0.985,
+    clip_min: float = 0.03,
+    clip_max: float = 0.97,
+    shrink: float = 0.85,
 ) -> float:
-    """Average clipped logits across samples to calibrate log score and prevent 0/1 overconfidence."""
+    """Pool logits with mild extremal shrinkage to curb log-score blowups on wrong tails."""
     if not predictions:
         raise ValueError("Cannot aggregate empty list of binary predictions")
     logits = []
     for raw_p in predictions:
-        p = max(clip_min, min(clip_max, float(raw_p)))
+        p = max(0.015, min(0.985, float(raw_p)))
         logits.append(math.log(p / (1.0 - p)))
-    mean_logit = sum(logits) / len(logits)
+    mean_logit = (sum(logits) / len(logits)) * shrink
     pooled = 1.0 / (1.0 + math.exp(-mean_logit))
     return max(clip_min, min(clip_max, pooled))
 
@@ -841,7 +842,7 @@ class FallTemplateBot2026(ForecastBot):
 
             Follow disciplined superforecasting methodology before giving your probability:
             (a) Resolution & time horizon: summarize exact resolution criteria, edge cases, and time left until resolution.
-            (b) Outside view & market anchor: estimate the historical base rate for this class of event. If external prediction markets appear in the research dossier, use them as a rough starting anchor ONLY after adjusting for differences in wording, resolution criteria, or closing dates.
+            (b) Outside view & market anchor: estimate the historical base rate for this class of event. If "Quantitative Market Data & Empirical Horizon Quantiles" provides a live spot price and empirical h-bar probability for a price threshold, anchor strongly on that empirical probability and adjust only for major known catalysts. If external prediction markets appear above, use them as a rough starting anchor ONLY after adjusting for wording, criteria, or closing-date differences.
             (c) Inside view update: weigh the latest primary data, official macro figures, and recent news headlines above (distinguishing confirmed facts from speculation).
             (d) Pre-mortem: state the strongest realistic case for No and the strongest realistic case for Yes.
             (e) Calibration check: avoid extreme probabilities (<3% or >97%) unless mechanically or legally near-certain, remembering the status quo carries inertia.
