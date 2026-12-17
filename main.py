@@ -171,15 +171,14 @@ def _aggregate_binary_log_odds(
     clip_max: float = 0.97,
     shrink: float = 0.85,
 ) -> float:
-    """Pool logits with mild extremal shrinkage to curb log-score blowups on wrong tails."""
+    """Linear opinion pool with logit shrinkage to prevent single-sample tail hijacking."""
     if not predictions:
         raise ValueError("Cannot aggregate empty list of binary predictions")
-    logits = []
-    for raw_p in predictions:
-        p = max(0.015, min(0.985, float(raw_p)))
-        logits.append(math.log(p / (1.0 - p)))
-    mean_logit = (sum(logits) / len(logits)) * shrink
-    pooled = 1.0 / (1.0 + math.exp(-mean_logit))
+    clamped = [max(0.0, min(1.0, float(raw_p))) for raw_p in predictions]
+    mean_p = sum(clamped) / len(clamped)
+    p_safe = max(0.015, min(0.985, mean_p))
+    shrunk_logit = math.log(p_safe / (1.0 - p_safe)) * shrink
+    pooled = 1.0 / (1.0 + math.exp(-shrunk_logit))
     return max(clip_min, min(clip_max, pooled))
 
 
@@ -247,7 +246,7 @@ def _aggregate_multiple_choice_log_pool(
     predictions: list[PredictedOptionList],
     expected_options: Sequence[str] | None = None,
 ) -> PredictedOptionList:
-    """Geometric-mean (logarithmic opinion pool) aggregation across multiple-choice samples."""
+    """Linear opinion pool aggregation across multiple-choice samples."""
     if not predictions:
         raise ValueError("Cannot aggregate empty list of multiple-choice predictions")
 
@@ -283,23 +282,22 @@ def _aggregate_multiple_choice_log_pool(
         maps.append(opt_map)
 
     n_opts = len(option_names)
-    eps = min(0.005, 0.25 / max(1, n_opts))
-    geo_means = [
-        math.exp(sum(math.log(max(eps, float(m[name]))) for m in maps) / len(maps))
+    linear_means = [
+        sum(max(0.0, float(m[name])) for m in maps) / len(maps)
         for name in option_names
     ]
-    total = sum(geo_means)
+    total = sum(linear_means)
     if total <= 0.0 or not math.isfinite(total):
-        geo_means = [1.0 / n_opts] * n_opts
+        linear_means = [1.0 / n_opts] * n_opts
 
     floor = 0.001
     if floor * n_opts < 1.0:
         probs = PredictedOptionList._normalize_with_minimum(
-            geo_means, minimum_probability=floor
+            linear_means, minimum_probability=floor
         )
     else:
-        s = sum(geo_means)
-        probs = [g / s for g in geo_means]
+        s = sum(linear_means)
+        probs = [v / s for v in linear_means]
 
     return PredictedOptionList(
         predicted_options=[
