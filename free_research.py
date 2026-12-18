@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import email.utils
-import html
+from html.parser import HTMLParser
 import io
 import ipaddress
 import json
@@ -89,15 +89,233 @@ def extract_primary_urls(text: str, max_urls: int = 2) -> list[str]:
     return urls
 
 
-def fetch_primary_url_excerpt(url: str, max_chars: int = 900) -> str:
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_SKIP_HTML_TAGS = frozenset({
+    "script", "style", "noscript", "svg", "template", "iframe",
+    "nav", "header", "footer", "aside", "form", "select", "menu", "button",
+})
+_SKIP_HTML_ROLES = frozenset({
+    "navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar",
+})
+_SKIP_HTML_ATTR_RE = re.compile(
+    r"(?:^|[\s_\-])(?:nav|navbar|sidebar|sidenav|breadcrumb|breadcrumbs|cookie|consent|"
+    r"footer|header|toc|menu|skip|leftcol|doc_nav|docs_nav|lang|language)(?:$|[\s_\-])",
+    re.I,
+)
+_MAIN_HTML_TAGS = frozenset({"main", "article"})
+_BLOCK_HTML_TAGS = frozenset({
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "div",
+    "section", "article", "main", "blockquote", "dd", "dt", "pre", "td", "th",
+})
+_SPA_HARD_SHELL_RE = re.compile(
+    r"(?:loading map\.\.\.|you need to enable javascript|please enable javascript|"
+    r"javascript is required|highest day:\s*no data|last updated\s*[—\-]\s*timeframe)",
+    re.I,
+)
+_SPA_SHORT_SHELL_RE = re.compile(
+    r"(?:checking your browser|just a moment\.\.\.|enable cookies|access denied|"
+    r"403 forbidden|please wait while)",
+    re.I,
+)
+
+
+def _fetch_wikipedia_url_extract(url: str, max_chars: int) -> str:
+    """Fetch clean plain-text prose from Wikipedia Action API for /wiki/ article URLs."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host.endswith(".wikipedia.org") or not parsed.path.startswith("/wiki/"):
+        return ""
+    lang = host.split(".")[0]
+    if lang in ("www", "m") or not re.match(r"^[a-z\-]{2,12}$", lang):
+        return ""
+    title = urllib.parse.unquote(parsed.path[len("/wiki/") :]).replace("_", " ").strip()
+    if not title or ":" in title:
+        return ""
+    try:
+        resp = requests.get(
+            f"https://{lang}.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "prop": "extracts",
+                "explaintext": 1,
+                "exchars": max_chars,
+                "redirects": 1,
+                "titles": title,
+                "format": "json",
+            },
+            headers=_HTTP_HEADERS,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        pages = (resp.json().get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            extract = re.sub(r"\s+", " ", (page.get("extract") or "")).strip()
+            if extract:
+                return extract[:max_chars]
+    except Exception as exc:
+        logger.debug(f"Wikipedia URL API extract failed ({url}): {exc}")
+    return ""
+
+
+class _CleanHtmlExtractor(HTMLParser):
+    """Extract main content blocks while stripping nav/sidebar/cookie/link-list chrome."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[tuple[str, bool, bool]] = []
+        self.skip_count = 0
+        self.main_count = 0
+        self.a_depth = 0
+        self.in_title = False
+        self.title_parts: list[str] = []
+        self.blocks: list[tuple[bool, str, int, int, str]] = []
+        self._cur: list[Any] | None = None
+
+    def _flush(self) -> None:
+        if self._cur is not None:
+            in_main, tag, _tot, lnk, parts = self._cur
+            txt = re.sub(r"\s+", " ", "".join(parts)).strip()
+            if txt:
+                self.blocks.append((in_main, tag, len(txt), lnk, txt))
+            self._cur = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self.in_title = True
+            return
+        if t in _VOID_HTML_TAGS:
+            if t == "br" and self._cur is not None:
+                parts = self._cur[4]
+                if parts and not parts[-1].endswith((" ", "\n")):
+                    parts.append(" ")
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        role = attr_map.get("role", "").lower().strip()
+        cls_id = f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
+        is_skip = (
+            t in _SKIP_HTML_TAGS
+            or role in _SKIP_HTML_ROLES
+            or (
+                t in ("div", "ul", "ol", "section", "aside")
+                and bool(_SKIP_HTML_ATTR_RE.search(cls_id))
+            )
+        )
+        is_main = (not is_skip) and (t in _MAIN_HTML_TAGS or role == "main")
+        self.stack.append((t, is_skip, is_main))
+        if is_skip:
+            self._flush()
+            self.skip_count += 1
+        if is_main:
+            self.main_count += 1
+        if t == "a":
+            self.a_depth += 1
+        if self.skip_count == 0 and t in _BLOCK_HTML_TAGS:
+            self._flush()
+            self._cur = [self.main_count > 0, t, 0, 0, []]
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self.in_title = False
+            return
+        if t in _VOID_HTML_TAGS:
+            return
+        if t == "a" and self.a_depth > 0:
+            self.a_depth -= 1
+        if self.skip_count == 0 and t in _BLOCK_HTML_TAGS:
+            self._flush()
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == t:
+                for _, was_skip, was_main in self.stack[i:]:
+                    if was_skip and self.skip_count > 0:
+                        self.skip_count -= 1
+                    if was_main and self.main_count > 0:
+                        self.main_count -= 1
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+        if self.skip_count > 0 or not data:
+            return
+        if not data.strip():
+            if self._cur is not None:
+                parts = self._cur[4]
+                if parts and not parts[-1][-1].isspace():
+                    parts.append(" ")
+            return
+        if self._cur is None:
+            self._cur = [self.main_count > 0, "div", 0, 0, []]
+        parts = self._cur[4]
+        if parts and not parts[-1][-1].isspace() and not data[0].isspace():
+            parts.append(" ")
+        parts.append(data)
+        n = len(data.strip())
+        self._cur[2] += n
+        if self.a_depth > 0:
+            self._cur[3] += n
+
+    def extract(self, max_chars: int) -> str:
+        self._flush()
+
+        def _filter_blocks(blks: list[tuple[bool, str, int, int, str]]) -> str:
+            out: list[str] = []
+            for _, tag, tot, lnk, txt in blks:
+                if tot < 120 and lnk >= 0.8 * tot and tag not in ("h1", "h2", "h3"):
+                    continue
+                out.append(txt)
+            return "\n".join(out)
+
+        main_txt = _filter_blocks([b for b in self.blocks if b[0]])
+        all_txt = _filter_blocks(self.blocks)
+        chosen = main_txt if len(main_txt) >= 180 else all_txt
+        title = re.sub(r"\s+", " ", "".join(self.title_parts)).strip()
+        if title and title.lower() not in chosen[:200].lower():
+            chosen = f"{title}\n{chosen}" if chosen else title
+        return chosen[:max_chars]
+
+
+def _extract_clean_html_text(raw_html: str, max_chars: int = 1200) -> str:
+    """Parse HTML to clean main-content text and reject unrendered JS/SPA shells."""
+    if not raw_html:
+        return ""
+    parser = _CleanHtmlExtractor()
+    parser.feed(raw_html)
+    parser.close()
+    chosen = parser.extract(max_chars * 2)
+    if not chosen:
+        return ""
+    if _SPA_HARD_SHELL_RE.search(chosen):
+        return ""
+    if len(chosen) < 600 and _SPA_SHORT_SHELL_RE.search(chosen):
+        return ""
+    return chosen[:max_chars]
+
+
+def fetch_primary_url_excerpt(url: str, max_chars: int = 1200) -> str:
     """Fetch a public resolution/reference webpage and extract clean plain text."""
     if not _is_safe_public_url(url):
         return ""
+    wiki_ext = _fetch_wikipedia_url_extract(url, max_chars)
+    if wiki_ext:
+        return wiki_ext
     try:
         resp = requests.get(url, headers=_HTTP_HEADERS, timeout=10, stream=True)
         resp.raise_for_status()
         if not _is_safe_public_url(resp.url):
             return ""
+        wiki_redir = _fetch_wikipedia_url_extract(resp.url, max_chars)
+        if wiki_redir:
+            return wiki_redir
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype and not any(t in ctype for t in ("text/html", "text/plain", "xml", "json")):
             return ""
@@ -110,12 +328,14 @@ def fetch_primary_url_excerpt(url: str, max_chars: int = 900) -> str:
             total += len(chunk)
             if total >= 200_000:
                 break
-        raw_html = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-        stripped = re.sub(
-            r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", raw_html
+        raw_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+        head_low = raw_text[:2000].lower()
+        is_html = "html" in ctype or (
+            not ctype and any(tok in head_low for tok in ("<html", "<body", "<div", "<p"))
         )
-        stripped = re.sub(r"(?s)<[^>]+>", " ", stripped)
-        clean = re.sub(r"\s+", " ", html.unescape(stripped)).strip()
+        if is_html:
+            return _extract_clean_html_text(raw_text, max_chars)
+        clean = re.sub(r"\s+", " ", raw_text).strip()
         return clean[:max_chars] if clean else ""
     except Exception as exc:
         logger.debug(f"Primary URL fetch failed ({url}): {exc}")
@@ -519,7 +739,7 @@ async def build_free_research_report(
     if url_blocks:
         ordered_sections.append(
             "### Primary Resolution / Reference Pages\n"
-            + "\n\n".join(url_blocks)[:1850]
+            + "\n\n".join(url_blocks)[:2000]
         )
     if outputs.get("fred"):
         ordered_sections.append(
