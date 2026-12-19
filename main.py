@@ -132,6 +132,8 @@ def _extract_numeric_percentiles_from_tail(
     tail = (reasoning or "").strip()[-700:]
     if not tail:
         return None
+    tail = re.sub(r"[\u2010-\u2015\u2212]", "-", tail)
+    tail = re.sub(r"[\u00a0\u202f]", " ", tail)
     parsed: dict[int, float] = {}
     for m in _NUMERIC_PCT_TAIL_RE.finditer(tail):
         suffix = tail[m.end() : m.end() + 20]
@@ -423,7 +425,7 @@ def _build_ensemble_llms() -> list[GeneralLlm]:
                 model="groq/qwen/qwen3.8-27b",
                 timeout=60,
                 allowed_tries=2,
-                max_tokens=850,
+                max_tokens=900,
                 fallbacks=[
                     "groq/openai/gpt-oss-120b",
                     "gemini/gemini-3.5-flash-lite",
@@ -454,7 +456,7 @@ def _build_ensemble_llms() -> list[GeneralLlm]:
                 model="groq/qwen/qwen3.8-27b",
                 timeout=60,
                 allowed_tries=2,
-                max_tokens=850,
+                max_tokens=900,
                 fallbacks=["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"],
             ),
             GeneralLlm(
@@ -846,7 +848,7 @@ class FallTemplateBot2026(ForecastBot):
             (e) Calibration check: avoid extreme probabilities (<3% or >97%) unless mechanically or legally near-certain, remembering the status quo carries inertia.
             {self._get_conditional_disclaimer_if_necessary(question)}
 
-            Keep your reasoning structured and concise (under ~350 words).
+            Keep your reasoning structured and concise (under ~220 words so your final answer block is never truncated).
             The last thing you write is your final answer as: "Probability: ZZ%", 0-100
             """
         )
@@ -938,7 +940,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
 
-            Keep your reasoning structured and concise (under ~350 words).
+            Keep your reasoning structured and concise (under ~220 words so your final answer block is never truncated).
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
             Option_A: Probability_A
             Option_B: Probability_B
@@ -1029,12 +1031,12 @@ class FallTemplateBot2026(ForecastBot):
             Follow disciplined quantitative superforecasting before setting percentiles:
             (a) Baseline & hard floor/anchor: identify the latest observed value or cumulative year-to-date count from Quantitative Market Data, FRED data, or primary sources above, plus time remaining until resolution.
             (b) Status quo & trend extrapolation: what happens if current rate/trend persists over the remaining horizon?
-            (c) Empirical & market calibration: whenever "Quantitative Market Data & Empirical Horizon Quantiles" or FRED empirical quantiles appear above, anchor your center and P10-P90 width closely on those empirical quantiles expressed in exact requested Units ({question.unit_of_measure if question.unit_of_measure else "question units"}, e.g. pp = percentage points), adjusting only for concrete scheduled catalysts or regime shifts.
-            (d) Tail scenarios & calibration: describe a concrete downside surprise (driving P10/P20) and upside shock (driving P80/P90), ensuring genuinely wide 90/10 intervals to protect log score against unexpected tails.
+            (c) Empirical & consensus calibration: whenever "50/50 regime-blended", "Empirical Horizon Quantiles", FRED quantiles, or "Wall Street EPS Consensus" (Low/High + recent surprises) appear above, anchor BOTH your center AND P10-P90 dispersion closely on those empirical/consensus bounds in exact requested Units ({question.unit_of_measure if question.unit_of_measure else "question units"}, e.g. pp = percentage points), adjusting only for concrete scheduled catalysts.
+            (d) Tail scenarios & sharpness check: describe a concrete downside surprise (P10/P20) and upside shock (P80/P90). Do NOT artificially stretch P10-P90 wider than empirical quantiles or analyst High/Low + historical surprise dispersion (ensemble pooling already captures model uncertainty); widen tails only when no empirical or consensus anchor exists.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
 
-            Keep your reasoning structured and concise (under ~350 words).
+            Keep your reasoning structured and concise (under ~220 words so your final answer block is never truncated).
             The last thing you write is your final answer as:
             "
             Percentile 10: XX (lowest number value)
@@ -1142,7 +1144,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
 
-            Keep your reasoning structured and concise (under ~350 words).
+            Keep your reasoning structured and concise (under ~220 words so your final answer block is never truncated).
             The last thing you write is your final answer as:
             "
             Percentile 10: YYYY-MM-DD (oldest date)

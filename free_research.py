@@ -510,7 +510,7 @@ def _format_polymarket_hit(m: dict[str, Any]) -> str | None:
         return None
 
 
-def fetch_prediction_markets(query: str, max_chars: int = 1000) -> str:
+def fetch_prediction_markets(query: str, max_chars: int = 1600) -> str:
     """Query Polymarket and Manifold public APIs for live market odds."""
     q = (query or "").strip()[:100]
     if not q:
@@ -520,21 +520,23 @@ def fetch_prediction_markets(query: str, max_chars: int = 1000) -> str:
     try:
         r_poly = requests.get(
             "https://gamma-api.polymarket.com/public-search",
-            params={"q": q, "limit_per_type": 4},
+            params={"q": q, "limit_per_type": 6},
             headers=_HTTP_HEADERS,
             timeout=10,
         )
         r_poly.raise_for_status()
         poly_added = 0
         for ev in r_poly.json().get("events") or []:
+            ev_added = 0
             for m in ev.get("markets") or []:
                 formatted = _format_polymarket_hit(m)
                 if formatted:
                     lines.append(formatted)
+                    ev_added += 1
                     poly_added += 1
-                    if poly_added >= 3:
+                    if ev_added >= 6 or poly_added >= 8:
                         break
-            if poly_added >= 3:
+            if poly_added >= 8:
                 break
     except Exception as exc:
         logger.debug(f"Polymarket search failed ({q}): {exc}")
@@ -646,7 +648,8 @@ async def _plan_queries(
         '- "fred_series_ids": list of 0-2 exact uppercase FRED series IDs if macroeconomic '
         "(e.g. DFF, CPIAUCSL, UNRATE, GDP), else []\n"
         '- "equity_query": exact company name or ticker ONLY if the question asks about a public stock/ETF/share price '
-        '(e.g. "Swara Baby Products", "SPCX"), else ""\n\n'
+        'or public company earnings/EPS/revenue/operating income/free cash flow '
+        '(e.g. "Swara Baby Products", "NIKE", "Micron", "SPCX"), else ""\n\n'
         f"Question: {question_text}\n"
         f"Resolution criteria: {resolution_criteria[:600]}"
     )
@@ -697,7 +700,7 @@ async def build_free_research_report(
             resolution_criteria,
             fine_print,
             as_of_date,
-            1300,
+            1600,
             equity_hint,
         ),
         "news": asyncio.to_thread(
@@ -734,7 +737,7 @@ async def build_free_research_report(
     if outputs.get("market_quant"):
         ordered_sections.append(
             "### Quantitative Market Data & Empirical Horizon Quantiles\n"
-            + outputs["market_quant"][:1300]
+            + outputs["market_quant"][:1600]
         )
     if url_blocks:
         ordered_sections.append(
@@ -748,7 +751,7 @@ async def build_free_research_report(
     if outputs.get("markets"):
         ordered_sections.append(
             "### External Prediction Market Benchmarks (Verify Criteria Match)\n"
-            + outputs["markets"][:1000]
+            + outputs["markets"][:1600]
         )
     if outputs.get("news"):
         ordered_sections.append(

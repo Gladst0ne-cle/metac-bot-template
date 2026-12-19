@@ -102,6 +102,21 @@ _PRICE_THRESHOLD_RE = re.compile(
     r"(?:[₹$€£¥]|USD|INR|EUR|GBP|JPY)?\s*([\d,]+(?:\.\d+)?)",
     re.I,
 )
+_EARNINGS_RE = re.compile(
+    r"\b(?:EPS|earnings per share|diluted earnings|operating income|free cash flow|"
+    r"quarterly revenue|GAAP|non-GAAP|earnings report|fiscal Q[1-4]|Q[1-4]\s+FY\d{2,4})\b",
+    re.I,
+)
+_EARNINGS_COMPANY_RE = re.compile(
+    r"What will\s+([A-Z][A-Za-z0-9&.\-\s]{1,40}?)(?:'s|’s)?\s+"
+    r"(?:report|GAAP|non-GAAP|diluted|quarterly|fiscal|operating|free cash flow|revenue|EPS)\b"
+)
+_US_TICKER_RE = re.compile(r"^[A-Z]{1,5}$")
+_NASDAQ_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept": "application/json",
+    "Connection": "close",
+}
 
 
 def _append_unique(dst: list[str], ticker: str) -> None:
@@ -444,6 +459,17 @@ def _summarize_spread(
             f"Empirical rolling {horizon}-bar spread quantiles in", spread, unit="pp"
         )
     )
+    if len(spread) >= 80:
+        recent = spread[-60:]
+        q_1y = np.percentile(spread, _PERCENTILES)
+        q_60 = np.percentile(recent, _PERCENTILES)
+        q_blend = 0.5 * q_1y + 0.5 * q_60
+        lines.append(
+            f"  Recent 60-bar spread std={float(np.std(recent)):.2f} pp; "
+            f"50/50 regime-blended {horizon}-bar spread quantiles in pp: "
+            f"P10={q_blend[0]:.2f}, P20={q_blend[1]:.2f}, P40={q_blend[2]:.2f}, "
+            f"P60={q_blend[3]:.2f}, P80={q_blend[4]:.2f}, P90={q_blend[5]:.2f}"
+        )
     return lines
 
 
@@ -540,7 +566,82 @@ def _extract_equity_query_heuristic(question_text: str) -> str:
     m_price = _EQUITY_PRICE_RE.search(txt)
     if m_price:
         return re.sub(r"\s+", " ", m_price.group(1)).strip()
+    if _EARNINGS_RE.search(txt):
+        m_paren = _PAREN_TICKER_RE.search(txt)
+        if m_paren and m_paren.group(1) not in ("USD", "EUR", "INR", "GBP", "JPY", "UTC"):
+            return m_paren.group(1)
+        m_earn = _EARNINGS_COMPANY_RE.search(txt)
+        if m_earn:
+            return re.sub(r"\s+", " ", m_earn.group(1)).strip()
     return ""
+
+
+def fetch_nasdaq_earnings_consensus(symbol: str) -> list[str]:
+    """Fetch free Nasdaq/Zacks quarterly EPS consensus, range, and 4Q surprise history."""
+    sym = (symbol or "").strip().upper()
+    if not _US_TICKER_RE.match(sym):
+        return []
+    lines: list[str] = []
+    try:
+        r_fc = requests.get(
+            f"https://api.nasdaq.com/api/analyst/{sym}/earnings-forecast",
+            headers=_NASDAQ_HEADERS,
+            timeout=8,
+        )
+        r_fc.raise_for_status()
+        q_rows = (((r_fc.json().get("data") or {}).get("quarterlyForecast") or {}).get("rows")) or []
+        parts: list[str] = []
+        for row in q_rows[:3]:
+            f_end = str(row.get("fiscalEnd") or "").strip()
+            cons = row.get("consensusEPSForecast")
+            lo = row.get("lowEPSForecast")
+            hi = row.get("highEPSForecast")
+            n_est = row.get("noOfEstimates")
+            up = row.get("up")
+            dn = row.get("down")
+            if f_end and cons not in (None, ""):
+                rng = f" [{lo}..{hi}]" if lo not in (None, "") and hi not in (None, "") else ""
+                meta_bits: list[str] = []
+                if n_est not in (None, ""):
+                    meta_bits.append(f"n={n_est}")
+                if up not in (None, "") or dn not in (None, ""):
+                    meta_bits.append(f"rev +{up or 0}/-{dn or 0}")
+                meta = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                parts.append(f"{f_end}: ${cons}{rng}{meta}")
+        if parts:
+            lines.append(
+                f"- Wall Street EPS Consensus (Nasdaq/Zacks, {sym}): " + "; ".join(parts)
+            )
+    except Exception as exc:
+        logger.debug(f"Nasdaq earnings forecast failed ({sym}): {exc}")
+
+    try:
+        r_sp = requests.get(
+            f"https://api.nasdaq.com/api/company/{sym}/earnings-surprise",
+            headers=_NASDAQ_HEADERS,
+            timeout=8,
+        )
+        r_sp.raise_for_status()
+        s_rows = (
+            ((r_sp.json().get("data") or {}).get("earningsSurpriseTable") or {}).get("rows")
+        ) or []
+        sp_parts: list[str] = []
+        for row in s_rows[:4]:
+            fq = str(row.get("fiscalQtrEnd") or "").strip()
+            eps = row.get("eps")
+            cons = row.get("consensusForecast")
+            pct = row.get("percentageSurprise")
+            if fq and eps not in (None, ""):
+                vs = f" vs ${cons}" if cons not in (None, "") else ""
+                pct_v = _clean_float(pct)
+                pct_s = f" ({pct_v:+.2f}%)" if pct_v is not None else ""
+                sp_parts.append(f"{fq}: ${eps}{vs}{pct_s}")
+        if sp_parts:
+            lines.append(f"- Recent 4Q EPS Surprises ({sym}): " + "; ".join(sp_parts))
+    except Exception as exc:
+        logger.debug(f"Nasdaq earnings surprise failed ({sym}): {exc}")
+
+    return lines
 
 
 def _extract_price_threshold(question_text: str) -> tuple[str, float] | None:
@@ -640,6 +741,17 @@ def _summarize_single_asset(
                 digits=digits,
             )
         )
+        if len(anchored) >= 80:
+            q_1y = np.percentile(anchored, _PERCENTILES)
+            q_60 = np.percentile(anchored[-60:], _PERCENTILES)
+            q_blend = 0.5 * q_1y + 0.5 * q_60
+            fmt_b = f".{digits}f"
+            lines.append(
+                f"  50/50 regime-blended {horizon}-bar anchored ending level: "
+                f"P10={format(q_blend[0], fmt_b)}, P20={format(q_blend[1], fmt_b)}, "
+                f"P40={format(q_blend[2], fmt_b)}, P60={format(q_blend[3], fmt_b)}, "
+                f"P80={format(q_blend[4], fmt_b)}, P90={format(q_blend[5], fmt_b)}"
+            )
         if threshold is not None:
             direction, target_val = threshold
             emp_prob = float(
@@ -694,11 +806,13 @@ def build_market_data_summary(
         if bars:
             bars_by_ticker[sym] = bars
 
-    if not bars_by_ticker:
-        return ""
-
     combined = f"{question_text}\n{resolution_criteria}\n{fine_print}"
     lines: list[str] = []
+    if as_of_date is None and _EARNINGS_RE.search(combined) and tickers:
+        lines.extend(fetch_nasdaq_earnings_consensus(tickers[0]))
+
+    if not bars_by_ticker:
+        return "\n".join(lines)[:max_chars]
 
     if (
         len(tickers) == 2
